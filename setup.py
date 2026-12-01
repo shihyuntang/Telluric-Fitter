@@ -5,6 +5,11 @@ import os
 import subprocess
 import sys
 import glob
+import shutil
+import fcntl
+import hashlib
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 # from distutils.command.install import install
 from setuptools.command.install import install
@@ -34,13 +39,6 @@ except ImportError:
     import_error_message('numpy')
     sys.exit()
 
-try:
-    import requests
-except ImportError:
-    import_error_message('requests')
-    sys.exit()
-
-
 """
 Below are some default values, which the user may change
 """
@@ -59,40 +57,59 @@ waveend = 5000
 #  TelluricFitter at once without overwriting input files
 num_rundirs = 2 * os.cpu_count() # two times the number of your cpu threads
 
-# Telluric modeling directory. This code will put all the data files in this directory.
-# NOTE: If you change this, you MUST make an environment variable call TELLURICMODELING that points
-#   to the new location!
-TELLURICMODELING = '{}/.TelFit/'.format(os.environ['HOME'])
+TELFIT_ROOT = Path.home() / '.TelFit'
+CURRENT_PROFILE = TELFIT_ROOT / 'current'
+DEFAULT_PROFILE = TELFIT_ROOT / 'profiles' / 'lblrtm-12.17_lnfl-3.2_aer-3.9'
+AER_LINE_FILE = Path('aer_v_3.9/line_file/aer_v_3.9')
+AER_ARCHIVE_URL = 'https://zenodo.org/api/records/18881607/files/aer_v_3.9.tgz/content'
+AER_ARCHIVE_MD5 = '2364f426c98eb21de820a5e704a791c5'
+RUNTIME_DATA = ('runlblrtm_v3.sh', 'MIPAS_atmosphere_profile', 'ParameterFile', 'TAPE5')
 
-# URL where the data is stored
-DATA_URL = 'https://zenodo.org/record/1202479/files/'
-
-if not TELLURICMODELING.endswith('/'):
-    TELLURICMODELING += '/'
-
-
-def ensure_dir(d):
-    """
-    Ensure a directory exists. Create it if not
-    """
-    if not os.path.exists(d):
-        os.makedirs(d)
+# Both variables select a manually staged build. A runtime-only setting can
+# point to current, which must never be used as a destination for a new build.
+STAGED_LINE_FILE = os.environ.get('TELFIT_LINE_FILE')
+TELLURICMODELING = os.environ.get('TELLURICMODELING') if STAGED_LINE_FILE else None
 
 
-def download_file(url, outfilename):
-    """
-    Download file from url, and save to outfilename
-    :param url:
-    :param outfilename:
-    :return:
-    """
-    r = requests.get(url, stream=True)
-    with open(outfilename, 'wb') as f:
-        for chunk in r.iter_content(chunk_size=1024):
-            if chunk:
-                f.write(chunk)
-                f.flush()
-    return
+def require_tools(names):
+    missing = [name for name in names if shutil.which(name) is None]
+    if missing:
+        raise SystemExit('Install the native build tools and try again. Missing: '
+                         + ', '.join(missing))
+
+
+def stage_default_profile(profile):
+    for name, tag, git_options in (
+        ('lblrtm', 'v12.17', []),
+        ('lnfl', 'v3.2', ['-c', 'url.https://github.com/.insteadOf=git@github.com:']),
+    ):
+        destination = profile / name
+        if destination.exists():
+            continue
+        require_tools(['git'])
+        with TemporaryDirectory(dir=profile) as staging:
+            source = Path(staging) / name
+            subprocess.check_call(['git', *git_options, 'clone', '--recursive',
+                                   '--branch', tag, f'https://github.com/AER-RC/{name.upper()}.git',
+                                   str(source)])
+            source.rename(destination)
+
+    if not (profile / AER_LINE_FILE).is_file():
+        require_tools(['curl', 'tar'])
+        with TemporaryDirectory(dir=profile) as staging:
+            archive = Path(staging) / 'aer_v_3.9.tgz'
+            subprocess.check_call(['curl', '-fL', '--retry', '3', '-o', str(archive), AER_ARCHIVE_URL])
+            checksum = hashlib.md5()
+            with archive.open('rb') as stream:
+                for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+                    checksum.update(chunk)
+            if checksum.hexdigest() != AER_ARCHIVE_MD5:
+                raise SystemExit('AER 3.9 download checksum mismatch. Run the build again.')
+            subprocess.check_call(['tar', '-xzf', str(archive), '-C', staging])
+            if not (Path(staging) / AER_LINE_FILE).is_file():
+                raise SystemExit('The AER 3.9 archive is missing its line file.')
+            name = AER_LINE_FILE.parts[0]
+            (Path(staging) / name).rename(profile / name)
 
 
 def GetCompilerString():
@@ -124,180 +141,177 @@ def GetCompilerString():
     for i in range(len(compilers)):
         compiler = compilers[i]
         try:
-            subprocess.check_call([compiler, '--help'], stdout=open("/dev/null"))
+            subprocess.check_call([compiler, '--version'], stdout=subprocess.DEVNULL)
             found = True
-        except OSError:
+        except (OSError, subprocess.CalledProcessError):
             found = False
         if found:
             break
     if not found:
-        raise OSError("Suitable compiler not found!")
+        raise OSError("No Fortran compiler found. Install gfortran or Intel ifort and make it available on PATH.")
     else:
         output = output + comp_strs[i] + "sgl"
     return output
 
 
-def gfortran_mode():
-    """
-    only for user with gfortran compiler
-    If gfortran version is later than v7.5.0, we need to add -std=legacy while compile the fortran code
-    """
-
-    # modify for lblrtm
-    a_file = open("{}lblrtm/build/makefile.common".format(TELLURICMODELING), "r")
-    list_of_lines = a_file.readlines()
-    list_of_lines[229] = '\tFCFLAG="-frecord-marker=4 -std=legacy" \\\n' # add -std=legacy for linux
-    list_of_lines[342] = '\tFCFLAG="-frecord-marker=4 -std=legacy" \\\n' # add -std=legacy for MacOS
-    list_of_lines[387] = '\tFCFLAG="-frecord-marker=4 -std=legacy" \\\n' # add -std=legacy for Windows
-
-    a_file = open("{}lblrtm/build/makefile.common".format(TELLURICMODELING), "w")
-    a_file.writelines(list_of_lines)
-    a_file.close()
-
-    # modify for lnfl
-    a_file = open("{}lnfl/build/makefile.common".format(TELLURICMODELING), "r")
-    list_of_lines = a_file.readlines()
-    list_of_lines[214] = '\tFCFLAG="-frecord-marker=4 -std=legacy" \\\n' # add -std=legacy for linux
-    list_of_lines[327] = '\tFCFLAG="-frecord-marker=4 -std=legacy" \\\n' # add -std=legacy for MacOS
-    list_of_lines[372] = '\tFCFLAG="-frecord-marker=4 -std=legacy" \\\n' # add -std=legacy for Windows
-
-    a_file = open("{}lnfl/build/makefile.common".format(TELLURICMODELING), "w")
-    a_file.writelines(list_of_lines)
-    a_file.close()
+def MakeTAPE3(directory, line_file, lowfreq, highfreq, filename='TAPE3'):
+    """Generate the binary line tape and publish it after LNFL completes."""
+    lnfl = next(path for path in directory.glob('lnfl_v*')
+                if path.is_file() and os.access(path, os.X_OK))
+    log_name = 'lnfl_run.log' if filename == 'TAPE3' else f'lnfl_{filename}.log'
+    log_path = directory / log_name
+    print(f'Generating TAPE3 with LNFL. See {log_path} for progress.', flush=True)
+    with TemporaryDirectory(dir=directory) as staging:
+        stage = Path(staging)
+        (stage / 'TAPE5').write_text(
+            '$ TAPE5 file for LNFL, generated by setup.py\n'
+            f'{lowfreq:10.3f}{highfreq:10.3f}\n'
+            '1111111111111111111111111111111111111111'
+        )
+        (stage / 'TAPE1').symlink_to(line_file.resolve())
+        with log_path.open('w') as log:
+            subprocess.check_call([str(lnfl)], stdout=log, stderr=subprocess.STDOUT, cwd=stage)
+        tape = stage / 'TAPE3'
+        if not tape.is_file() or tape.stat().st_size == 0:
+            raise SystemExit(f'LNFL did not generate TAPE3. See {log_path}.')
+        tape.replace(directory / filename)
 
 
+def MakeLBLRTM(profile, line_file, make_str):
+    """Build the staged sources and create this profile's runtime files."""
+    if not line_file.is_file() or line_file.stat().st_size == 0:
+        raise SystemExit(f'TELFIT_LINE_FILE must point to the extracted ASCII line file: {line_file}')
+    for source in ('lnfl', 'lblrtm'):
+        makefile = profile / source / 'build' / f'make_{source}'
+        if not makefile.is_file():
+            raise SystemExit(f'Missing staged source: {makefile}. Check TELLURICMODELING.')
+    modeling_dir = str(profile) + '/'
 
-def MakeTAPE3(directory):
-    """
-    The following will generate a TAPE3, which is needed for LBLRTM.
-     The directory of the lnfl executable must be given.
-    """
-    # Delete any tape files that are already there
-    for fname in ["TAPE1", "TAPE2", "TAPE5", "TAPE6", "TAPE10"]:
-        if fname in os.listdir(directory):
-            subprocess.check_call(["rm", "{0:s}{1:s}".format(directory, fname)])
-
-
-    #Make the parameter file (TAPE5)
-    wavenum_start = ("%.3f" % (1e7 / waveend)).rjust(10)
-    wavenum_end = ("%.3f" % (1e7 / wavestart)).rjust(10)
-    lines = ["$ TAPE5 file for LNFL, generated by setup.py\n", ]
-    lines.append("%s%s\n" % (wavenum_start, wavenum_end))
-    lines.append("1111111111111111111111111111111111111111")
-    outfile = open(u"{0:s}TAPE5".format(directory), "w")
-    outfile.writelines(lines)
-    outfile.close()
-
-
-    #Link the HITRAN line list to the current directory
-    linfile = u"{0:s}/aer_v_3.2/line_file/aer_v_3.2".format(TELLURICMODELING)
-    subprocess.check_call(["ln", "-s", linfile, u"{0:s}TAPE1".format(directory)])
-
-
-    #Run LNFL to generate TAPE3
-    lnfl_ex = [f for f in os.listdir(directory) if "lnfl" in f][0]
-    print("\nUsing LNFL to generate a linelist for use by LBLRTM")
-    print("  You may change the wavelength range at the top of ")
-    print("  the setup.py script. Saving run information in")
-    print("        lnfl_run.log")
-    print("  This may take a while...\n")
-    subprocess.check_call([u"./{0:s}".format(lnfl_ex)], stdout=open("lnfl_run.log", "w"),
-                          stderr=subprocess.STDOUT, cwd=directory)
-
-    return
-
-
-
-
-
-def MakeLBLRTM():
-    """
-    The following is called by build. It does the following things
-    1) Gets the lblrtm files from server
-    2) Unpacks all the lblrtm tar-files
-    3) Builds the lblrtm and lnfl executables using their makefiles
-        Note: the fortran compiler is determined above
-    4) Generates a TAPE3 using LNFL, which LBLRTM needs as a static input
-    5) Generates rundirs in the current directory, and populates them
-        with the necessary files
-    6) Outputs the bash commands that need to be run in order to setup
-        the correct environment variables, and offers to append these
-        to the user's ~/.bashrc
-    """
-
-    ensure_dir(TELLURICMODELING)
-
-    #Get/Unpack the tar files
-    for fname in ['aer_v_3.2.tar.gz', 'aerlnfl_v2.6.tar.gz', 'aerlbl_v12.2.1.tar.gz']:
-        if fname not in os.listdir(TELLURICMODELING):
-            url = '{}{}'.format(DATA_URL, fname)
-            print('Downloading data from {} and putting it in directory {}'.format(url, TELLURICMODELING))
-            download_file(url, '{}{}'.format(TELLURICMODELING, fname))
-        print("Un-packing {}".format(fname))
-        subprocess.check_call(["tar", "-xzf", '{}{}'.format(TELLURICMODELING, fname), '-C', TELLURICMODELING])
-
-    #Build the executables
-    make_str = GetCompilerString()
-
-    try:
-        subprocess.check_call(["make", "-f", "make_lnfl", make_str], cwd="{}lnfl/build".format(TELLURICMODELING))
-        subprocess.check_call(["make", "-f", "make_lblrtm", make_str], cwd="{}lblrtm/build".format(TELLURICMODELING))
-    except:
-        gfortran_mode()
-        subprocess.check_call(["make", "-f", "make_lnfl", make_str], cwd="{}lnfl/build".format(TELLURICMODELING))
-        subprocess.check_call(["make", "-f", "make_lblrtm", make_str], cwd="{}lblrtm/build".format(TELLURICMODELING))
+    make_args = [make_str]
+    if 'GNU' in make_str:
+        # Keep four-byte records and single precision for TelFit's binary reader.
+        # Named AER targets replace FCFLAG in a recursive make; call all directly.
+        platform = 'OS_X' if sys.platform == 'darwin' else 'linux'
+        make_args = ['all', 'P_TYPE=sgl', 'FC_TYPE=gnu', 'PLTFRM=' + platform,
+                     'FC=gfortran', 'FCFLAG=-frecord-marker=4 -std=legacy',
+                     'UTIL_FILE=util_gfortran.f90']
+    subprocess.check_call(["make", "-f", "make_lnfl"] + make_args,
+                          cwd="{}lnfl/build".format(modeling_dir))
+    lblrtm_build = "{}lblrtm/build".format(modeling_dir)
+    netcdf_flags = []
+    if os.path.isfile(os.path.join(lblrtm_build, 'addlibs.inc')) and shutil.which('nf-config'):
+        netcdf_flags = ['NCL=' + subprocess.check_output(['nf-config', '--prefix'], text=True).strip() + '/lib',
+                        'NCI=' + subprocess.check_output(['nf-config', '--includedir'], text=True).strip()]
+        if shutil.which('nc-config'):
+            netcdf_flags.append('ADDLIB=' + subprocess.check_output(['nc-config', '--libs'], text=True).strip())
+    subprocess.check_call(["make", "-f", "make_lblrtm"] + make_args + netcdf_flags,
+                          cwd=lblrtm_build)
 
     #Generate a TAPE3, if necessary.
-    if "TAPE3" not in os.listdir("{}lnfl".format(TELLURICMODELING)):
-        MakeTAPE3("{}lnfl/".format(TELLURICMODELING))
+    tape3 = profile / 'lnfl' / 'TAPE3'
+    if not tape3.is_file() or tape3.stat().st_size == 0:
+        MakeTAPE3(tape3.parent, line_file, 1e7 / waveend, 1e7 / wavestart)
 
     #Make run directories with all of the relevant files/scripts/etc.
     # THIS MAY NOT WORK IF PIP DOESN'T HAVE DATA WHERE I THINK IT WILL BE!
     for i in range(1, num_rundirs + 1):
-        directory = "{}rundir{}".format(TELLURICMODELING, i)
+        directory = "{}rundir{}".format(modeling_dir, i)
         print(u"Making {0:s}".format(directory))
-        ensure_dir(directory)
-        ensure_dir(u"{0:s}/OutputModels".format(directory))
-        for fname in ["runlblrtm_v3.sh", "MIPAS_atmosphere_profile", "ParameterFile", "TAPE5"]:
+        Path(directory, 'OutputModels').mkdir(parents=True, exist_ok=True)
+        for fname in RUNTIME_DATA:
             subprocess.check_call(["cp", "data/{0:s}".format(fname), u"{0:s}/".format(directory)])
 
         if "TAPE3" in os.listdir(directory):
             subprocess.check_call(["rm", "%s/TAPE3" % directory])
-        subprocess.check_call(["ln", "-s", u"{0:s}/lnfl/TAPE3".format(TELLURICMODELING),
+        subprocess.check_call(["ln", "-s", u"{0:s}/lnfl/TAPE3".format(modeling_dir),
                                u"{0:s}/TAPE3".format(directory)])
 
-        lblrtm_ex = [f for f in os.listdir("{}lblrtm".format(TELLURICMODELING)) if f.startswith("lblrtm")][0]
+        lblrtm_dir = "{}lblrtm".format(modeling_dir)
+        lblrtm_ex = [f for f in os.listdir(lblrtm_dir) if f.startswith("lblrtm_v")
+                     and os.path.isfile(os.path.join(lblrtm_dir, f))
+                     and os.access(os.path.join(lblrtm_dir, f), os.X_OK)][0]
         if "lblrtm" in os.listdir(directory):
             subprocess.check_call(["rm", u"{0:s}/lblrtm".format(directory)])
-        subprocess.check_call(["ln", "-s", "{0:s}/lblrtm/{1:s}".format(TELLURICMODELING, lblrtm_ex),
+        subprocess.check_call(["ln", "-s", "{0:s}/lblrtm/{1:s}".format(modeling_dir, lblrtm_ex),
                                u"{0:s}/lblrtm".format(directory)])
 
-        #Make sure the permissions are correct:
-        subprocess.check_call(["chmod", "-R", "777", u"{0:s}/".format(directory)])
+        # LBLRTM >=12.14 reads the water continuum from a runtime data file.
+        continuum = os.path.join(lblrtm_dir, 'data', 'absco-ref_wv-mt-ckd.nc')
+        if os.path.isfile(continuum):
+            shutil.copy2(continuum, directory)
 
     return
 
 
-"""
-The following classes call MakeLBLRTM, and then do the normal
-  installation stuff
-"""
-class CustomInstallCommand(install):
-    def run(self):
-        MakeLBLRTM()
-        install.run(self)
+def check_profile(profile):
+    """Check that the native executable can generate a transmission tape."""
+    with TemporaryDirectory(dir=profile) as staging:
+        shutil.copy2('data/TAPE5', staging)
+        shutil.copy2(profile / 'rundir1' / 'absco-ref_wv-mt-ckd.nc', staging)
+        for name in ('TAPE3', 'lblrtm'):
+            (Path(staging) / name).symlink_to(profile / 'rundir1' / name)
+        output = subprocess.run(['./lblrtm'], cwd=staging, capture_output=True, text=True)
+        tape = Path(staging) / 'TAPE12'
+        if output.returncode or not tape.is_file() or not tape.stat().st_size:
+            raise SystemExit('LBLRTM could not generate a transmission tape:\n'
+                             + output.stdout + output.stderr)
+
+
+def prepare_profile():
+    if STAGED_LINE_FILE and not TELLURICMODELING:
+        raise SystemExit('Set TELLURICMODELING to the root of the staged TelFit profile.')
+    if STAGED_LINE_FILE:
+        profile = Path(TELLURICMODELING).expanduser().resolve()
+        line_file = Path(STAGED_LINE_FILE).expanduser()
+    else:
+        profile = DEFAULT_PROFILE
+        line_file = profile / AER_LINE_FILE
+    profile.mkdir(parents=True, exist_ok=True)
+    # The direct build and the pip wheel build both use this hook.
+    with (profile / '.build.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if STAGED_LINE_FILE:
+            require_tools(['make'])
+            MakeLBLRTM(profile, line_file, GetCompilerString())
+            return
+
+        marker = profile / '.build-complete'
+        runtime_files = (*RUNTIME_DATA, 'TAPE3', 'lblrtm', 'absco-ref_wv-mt-ckd.nc')
+        ready = all((profile / f'rundir{i}' / name).is_file()
+                    for i in range(1, num_rundirs + 1) for name in runtime_files)
+        ready = ready and (profile / 'rundir1' / 'TAPE3').stat().st_size > 0
+        if not ready:
+            if marker.is_file():
+                marker.unlink()
+            require_tools(['make', 'nc-config', 'nf-config'])
+            make_str = GetCompilerString()
+            stage_default_profile(profile)
+            MakeLBLRTM(profile, line_file, make_str)
+        if not ready or not marker.is_file():
+            check_profile(profile)
+            marker.touch()
+        else:
+            print(f'Using existing TelFit profile: {profile}')
+
+        # Build a reusable tape for the IGRINS H and K bands. The bounds
+        # 3800-7800 cm^-1 correspond to about 1.28-2.63 microns. A smaller
+        # tape lets LBLRTM read fewer lines from the same AER database.
+        # Keep the full tape for requests that fall outside the compact
+        # tape's usable range. See the endpoint margin in _run_lblrtm().
+        compact = profile / 'lnfl' / 'TAPE3_3800-7800'
+        if not compact.is_file() and line_file.is_file():
+            MakeTAPE3(compact.parent, line_file, 3800, 7800, compact.name)
+
+        if not CURRENT_PROFILE.is_symlink() and not CURRENT_PROFILE.exists():
+            CURRENT_PROFILE.symlink_to(profile.relative_to(TELFIT_ROOT), target_is_directory=True)
 
 
 class CustomBuildExtCommand(build_ext):
     def run(self):
-        MakeLBLRTM()
         build_ext.run(self)
+        prepare_profile()
 
 
-"""
-  This only does the install. Useful if something went wrong
-  but LBLRTM already installed
-"""
 class OnlyInstall(install):
     def run(self):
         install.run(self)
@@ -308,16 +322,16 @@ requires = ['matplotlib',
             'scipy>=0.13',
             'astropy>=0.2',
             'lockfile',
-            'pysynphot>=0.7',
+            'synphot',
             'fortranformat<1.0',
             'cython',
             'requests']
 
 example_files = []
+example_root = Path(TELLURICMODELING).expanduser() if TELLURICMODELING else DEFAULT_PROFILE
 for d in glob.glob(os.path.join('examples', '*')):
-    dir = os.path.join(TELLURICMODELING, d)
     files = [f for f in glob.glob(os.path.join(d, '*'))]
-    example_files.append((dir, files))
+    example_files.append((str(example_root / d), files))
 
 data_files = [('', ['data/MIPAS_atmosphere_profile',
                         'data/ParameterFile',

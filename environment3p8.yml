@@ -24,4 +24,4 @@ dependencies:
   - twine
   - pip
   - pip:
-    - pysynphot
+    - synphot
