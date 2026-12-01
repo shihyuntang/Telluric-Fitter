@@ -8,6 +8,7 @@ import glob
 import shutil
 import fcntl
 import hashlib
+import shlex
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -200,10 +201,23 @@ def MakeLBLRTM(profile, line_file, make_str):
     lblrtm_build = "{}lblrtm/build".format(modeling_dir)
     netcdf_flags = []
     if os.path.isfile(os.path.join(lblrtm_build, 'addlibs.inc')) and shutil.which('nf-config'):
-        netcdf_flags = ['NCL=' + subprocess.check_output(['nf-config', '--prefix'], text=True).strip() + '/lib',
+        fortran_lib = subprocess.check_output(['nf-config', '--prefix'], text=True).strip() + '/lib'
+        netcdf_flags = ['NCL=' + fortran_lib,
                         'NCI=' + subprocess.check_output(['nf-config', '--includedir'], text=True).strip()]
+        netcdf_libs = ''
         if shutil.which('nc-config'):
-            netcdf_flags.append('ADDLIB=' + subprocess.check_output(['nc-config', '--libs'], text=True).strip())
+            netcdf_libs = subprocess.check_output(['nc-config', '--libs'], text=True).strip()
+        if sys.platform.startswith('linux'):
+            # -L locates the libraries at link time. Record their directories
+            # for the Linux loader too, including libraries installed in Conda.
+            library_dirs = [fortran_lib]
+            library_dirs.extend(flag[2:] for flag in shlex.split(netcdf_libs)
+                                if flag.startswith('-L') and len(flag) > 2)
+            runtime_flags = ' '.join(shlex.quote(f'-Wl,-rpath,{path}')
+                                     for path in dict.fromkeys(library_dirs))
+            netcdf_libs = f'{netcdf_libs} {runtime_flags}'.strip()
+        if netcdf_libs:
+            netcdf_flags.append('ADDLIB=' + netcdf_libs)
     subprocess.check_call(["make", "-f", "make_lblrtm"] + make_args + netcdf_flags,
                           cwd=lblrtm_build)
 
@@ -280,14 +294,15 @@ def prepare_profile():
         ready = all((profile / f'rundir{i}' / name).is_file()
                     for i in range(1, num_rundirs + 1) for name in runtime_files)
         ready = ready and (profile / 'rundir1' / 'TAPE3').stat().st_size > 0
-        if not ready:
+        # A failed smoke test leaves populated run directories without a marker.
+        # Retry the native build so it can relink against the current libraries.
+        if not ready or not marker.is_file():
             if marker.is_file():
                 marker.unlink()
             require_tools(['make', 'nc-config', 'nf-config'])
             make_str = GetCompilerString()
             stage_default_profile(profile)
             MakeLBLRTM(profile, line_file, make_str)
-        if not ready or not marker.is_file():
             check_profile(profile)
             marker.touch()
         else:
