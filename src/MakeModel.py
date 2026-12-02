@@ -28,6 +28,8 @@ import sys
 import subprocess
 import os
 from collections import defaultdict
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import struct
 import warnings
 import time
@@ -42,11 +44,6 @@ from astropy import units
 
 import DataStructures
 import MakeTape5
-
-
-DEFAULT_TELLURICMODELING = '{}/.TelFit/'.format(os.environ['HOME'])
-
-
 
 
 # Dectionary giving the number to molecule name for LBLRTM
@@ -102,17 +99,18 @@ class ModelerException(Exception):
 
 class Modeler:
     def __init__(self, debug=False,
-                 TelluricModelingDirRoot=DEFAULT_TELLURICMODELING,
-                 nmolecules=12, print_lblrtm_output=True):
+                 TelluricModelingDirRoot=None,
+                 nmolecules=12, print_lblrtm_output=True, prefer_hk_tape=False):
         """
         Initialize a modeler instance
 
         :param debug: If True, it will print some extra information to the screen when making telluric models.
         :param TelluricModelingDirRoot: Root directory to do the actual telluric modeling. The default
-                                        installation puts this in ~/.TelFit/
+                                        installation uses the profile at ~/.TelFit/current/
         :param nmolecules: The number of molecules to include in the telluric model. Probably don't change
                            this, and definitely don't increase it!
-        :param printoutshow:  Printing all fortran ourputs? Default is True.
+        :param print_lblrtm_output: Print LBLRTM output.
+        :param prefer_hk_tape: Use the compact H/K line tape when available and in range.
         :return: None
         """
 
@@ -120,16 +118,17 @@ class Modeler:
         indices = {}
         self.debug = debug
         self.print_lblrtm_output = print_lblrtm_output
-        if not TelluricModelingDirRoot.endswith("/"):
-            TelluricModelingDirRoot = TelluricModelingDirRoot + "/"
-        if not 'rundir1' in os.listdir(TelluricModelingDirRoot):
-            try:
-                TelluricModelingDirRoot = os.environ['TELLURICMODELING']
-            except KeyError:
-                raise ModelerException('Directory {} is not configured correctly or does not exist, and the '
-                                       'environment variable TELLURICMODELING is not set!'.format(
-                    TelluricModelingDirRoot))
-        self.TelluricModelingDirRoot = TelluricModelingDirRoot
+        if TelluricModelingDirRoot is None:
+            home = os.path.expanduser('~/.TelFit')
+            current = os.path.join(home, 'current')
+            default = current if os.path.lexists(current) else home
+            TelluricModelingDirRoot = os.environ.get('TELLURICMODELING') or default
+        root = os.path.realpath(os.path.expanduser(TelluricModelingDirRoot))
+        if not os.path.isdir(os.path.join(root, 'rundir1')):
+            raise ModelerException(f'No TelFit run directories at {root}. Install a TelFit profile '
+                                   'or set TELLURICMODELING to a built profile.')
+        self.TelluricModelingDirRoot = root + '/'
+        self.hk_tape = Path(root) / 'lnfl' / 'TAPE3_3800-7800' if prefer_hk_tape else None
 
         #Determine working directories
         self.FindWorkingDirectory()
@@ -327,6 +326,33 @@ class Modeler:
         self.lock = lock
 
 
+    def _run_lblrtm(self, lowfreq, highfreq):
+        work = Path(self.TelluricModelingDir)
+        output = None if self.print_lblrtm_output else subprocess.DEVNULL
+        command = ['sh', 'runlblrtm_v3.sh']
+        # Keep at least 25 cm^-1 of line data beyond each requested endpoint.
+        if (self.hk_tape is None or lowfreq < 3825 or highfreq > 7775
+                or not self.hk_tape.is_file()):
+            subprocess.check_call(command, cwd=work, stdout=output, stderr=output)
+            return
+
+        # LBLRTM opens the fixed name TAPE3. Use a private directory so the
+        # original tape in the shared run directory remains available.
+        with TemporaryDirectory(dir=work) as staging:
+            run = Path(staging)
+            (run / 'TAPE3').symlink_to(self.hk_tape)
+            for name in ('TAPE5', 'runlblrtm_v3.sh', 'lblrtm', 'absco-ref_wv-mt-ckd.nc'):
+                source = work / name
+                if source.exists():
+                    (run / name).symlink_to(source)
+            try:
+                subprocess.check_call(command, cwd=run, stdout=output, stderr=output)
+                if not (run / 'TAPE12_ex').is_file():
+                    raise RuntimeError(f'LBLRTM did not write a transmission tape in {work}')
+            finally:
+                for tape in run.glob('TAPE*_ex'):
+                    tape.replace(work / tape.name)
+
     def MakeModel(self, pressure=795.0, temperature=283.0, lowfreq=4000, highfreq=4600, angle=45.0, humidity=50.0,
                   co2=368.5, o3=3.9e-2, n2o=0.32, co=0.14, ch4=1.8, o2=2.1e5, no=1.1e-19, so2=1e-4, no2=1e-4, nh3=1e-4,
                   hno3=5.6e-4, lat=30.6, alt=2.1, wavegrid=None, resolution=None, save=False, libfile=None,
@@ -443,17 +469,7 @@ class Modeler:
 
                 MakeTape5.WriteTape5(parameters, output=TelluricModelingDir + "TAPE5", atmosphere=Atmosphere)
 
-                #Run lblrtm
-                cmd = "cd " + TelluricModelingDir + ";sh runlblrtm_v3.sh"
-                try:
-                    if self.print_lblrtm_output:
-                        command = subprocess.check_call(cmd, shell=True)
-                    if not self.print_lblrtm_output:
-                        command = subprocess.check_call(cmd, shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
-                except subprocess.CalledProcessError:
-                    raise subprocess.CalledProcessError("Error: Command '{}' failed in directory {}".format(cmd, TelluricModelingDir))
-      
+                self._run_lblrtm(lowfreq, parameters[18])
 
                 #Read in TAPE12, which is the output of LBLRTM
                 freq, transmission = self.ReadTAPE12(TelluricModelingDir, appendto=(freq, transmission))
@@ -463,16 +479,7 @@ class Modeler:
         parameters[18] = highfreq
         MakeTape5.WriteTape5(parameters, output=TelluricModelingDir + "TAPE5", atmosphere=Atmosphere)
 
-        #Run lblrtm for the last time
-        cmd = "cd " + TelluricModelingDir + ";sh runlblrtm_v3.sh"
-        try:
-            if self.print_lblrtm_output:
-                command = subprocess.check_call(cmd, shell=True)
-            if not self.print_lblrtm_output:
-                command = subprocess.check_call(cmd, shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-  
-        except subprocess.CalledProcessError:
-            raise subprocess.CalledProcessError("Error: Command '{}' failed in directory {}".format(cmd, TelluricModelingDir))
+        self._run_lblrtm(lowfreq, highfreq)
 
         #Read in TAPE12, which is the output of LBLRTM
         freq, transmission = self.ReadTAPE12(TelluricModelingDir, appendto=(freq, transmission))

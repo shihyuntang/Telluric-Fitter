@@ -20,10 +20,13 @@
 import numpy as np
 from scipy.interpolate import InterpolatedUnivariateSpline as spline
 from scipy.interpolate import UnivariateSpline as smoother
+from scipy.interpolate import interpn
 from scipy.signal import argrelmin, fftconvolve
 import matplotlib.pyplot as plt
-from pysynphot.observation import Observation
-from pysynphot.spectrum import ArraySourceSpectrum, ArraySpectralElement
+from synphot import Observation, SourceSpectrum, SpectralElement
+from synphot.models import Empirical1D
+from synphot.binning import calcbinflux
+from synphot.utils import merge_wavelengths
 
 import DataStructures
 
@@ -183,9 +186,9 @@ def savitzky_golay(y, window_size, order, deriv=0, rate=1):
     from math import factorial
 
     try:
-        window_size = np.abs(np.int(window_size))
-        order = np.abs(np.int(order))
-    except ValueError, msg:
+        window_size = np.abs(int(window_size))
+        order = np.abs(int(order))
+    except ValueError:
         raise ValueError("window_size and order have to be of type int")
     if window_size % 2 != 1 or window_size < 1:
         raise TypeError("window_size size must be a positive odd number")
@@ -194,7 +197,7 @@ def savitzky_golay(y, window_size, order, deriv=0, rate=1):
     order_range = range(order+1)
     half_window = (window_size -1) // 2
     # precompute coefficients
-    b = np.mat([[k**i for i in order_range] for k in range(-half_window, half_window+1)])
+    b = np.asmatrix([[k**i for i in order_range] for k in range(-half_window, half_window+1)])
     m = np.linalg.pinv(b).A[deriv] * rate**deriv * factorial(deriv)
     # pad the signal at the extremes with
     # values taken from the signal itself
@@ -283,7 +286,7 @@ def RebinData(data, xgrid, synphot=True):
   This function rebins (x,y) data onto the grid given by the array xgrid
     It is designed to rebin to a courser wavelength grid, but can also
     interpolate to a finer grid.
-  if synphot=True, it uses pySynphot for the rebinning, which conserves flux
+  if synphot=True, it uses synphot for the rebinning, which conserves flux
     Otherwise, it just interpolates the data and continuum which is faster
     but could cause problems.
   """
@@ -293,21 +296,10 @@ def RebinData(data, xgrid, synphot=True):
     if isinstance(xgrid, u.Quantity):
         xgrid = xgrid.value
 
-    #Do the actual rebinning
     newdata = DataStructures.xypoint(x=xgrid)
-    newdata.y = rebin_spec(data.x, data.y, xgrid)
-    newdata.cont = rebin_spec(data.x, data.cont, xgrid)
-    newdata.err = rebin_spec(data.x, data.err, xgrid) #Unlikely to be correct!
-
-    #pysynphot has edge effect issues on the first and last index.
-    firstindex = np.argmin(np.abs(data.x - xgrid[0]))
-    lastindex = np.argmin(np.abs(data.x - xgrid[-1]))
-    newdata.y[0] = data.y[firstindex]
-    newdata.y[-1] = data.y[lastindex]
-    newdata.cont[0] = data.cont[firstindex]
-    newdata.cont[-1] = data.cont[lastindex]
-    newdata.err[0] = data.err[firstindex]
-    newdata.err[-1] = data.err[lastindex]
+    newdata.y, newdata.cont, newdata.err = _rebin_spectra(
+        data.x, xgrid, (data.y, data.cont, data.err)
+    )
 
     #Re-apply units
     newdata.x *= xunits
@@ -342,17 +334,72 @@ def RebinData(data, xgrid, synphot=True):
 
 
 
+def RebinFlux(data, xgrid):
+  """Rebin only flux when the caller has no use for continuum or errors."""
+  data, _, yunits = data.strip_units()
+  if isinstance(xgrid, u.Quantity):
+      xgrid = xgrid.value
+  return _rebin_spectra(data.x, xgrid, (data.y,))[0] * yunits
+
+
+def _rebin_spectra(wave, grid, spectra):
+  """Apply the synphot binning arithmetic directly to overlapping numeric grids."""
+  endpoints = [np.argmin(np.abs(wave - grid[0])), np.argmin(np.abs(wave - grid[-1]))]
+  if (wave.ndim != 1 or grid.ndim != 1 or min(wave.size, grid.size) < 2
+      or wave.dtype != np.float64 or grid.dtype != np.float64
+      or wave[0] <= 0 or grid[0] < wave[0] or grid[-1] > wave[-1]
+      or not np.all(np.diff(wave) > 0) or not np.all(np.diff(grid) > 0)
+      or any(flux.dtype != np.float64 or not np.all(np.isfinite(flux) & (flux >= 0))
+             for flux in spectra)):
+    result = [rebin_spec(wave, flux, grid) for flux in spectra]
+  else:
+    # Match synphot's bin edges, taper and integration order.
+    edges = np.empty(grid.size + 1, dtype=np.float64)
+    edges[1:-1] = (grid[1:] + grid[:-1]) / 2
+    edges[0] = 2 * grid[0] - edges[1]
+    edges[-1] = 2 * grid[-1] - edges[-2]
+    left = wave[0] ** 2 / wave[1]
+    right = wave[-1] ** 2 / wave[-2]
+    bins = merge_wavelengths(edges, grid)
+    result = []
+    for flux in spectra:
+      wavelengths = wave
+      values = flux
+      if flux[0] != 0:
+        wavelengths = np.r_[left, wavelengths]
+        values = np.r_[0, values]
+      if flux[-1] != 0:
+        wavelengths = np.r_[wavelengths, right]
+        values = np.r_[values, 0]
+      samples = merge_wavelengths(bins, merge_wavelengths(wavelengths, wave))
+      samples = samples[samples > 0]
+      indices = np.searchsorted(samples, edges)
+      # Empirical1D uses SciPy's interpn. Preserve its interpolation arithmetic.
+      sampled = interpn((wavelengths,), values, samples, bounds_error=False, fill_value=0)
+      averages = (sampled[1:] + sampled[:-1]) * 0.5
+      rebinned, _ = calcbinflux(grid.size, indices[:-1], indices[1:], averages, np.diff(samples))
+      result.append(rebinned)
+
+  # Preserve TelFit's endpoint values after integration.
+  for rebinned, flux in zip(result, spectra):
+    rebinned[[0, -1]] = flux[endpoints]
+  return result
+
+
 def rebin_spec(wave, specin, wavnew):
   """
   This takes in an x and y array, as well as the desired new x-array,
     and outputs the re-binned y array.
   """
-  spec = ArraySourceSpectrum(wave=wave, flux=specin)
+  # Preserve the legacy numerical Angstrom/PHOTLAM convention.
+  spec = SourceSpectrum(Empirical1D, points=wave, lookup_table=specin)
+  # pysynphot force='taper' tapered even fully overlapping spectra.
+  spec = spec.taper()
   f = np.ones(len(wave))
-  filt = ArraySpectralElement(wave, f)
+  filt = SpectralElement(Empirical1D, points=wave, lookup_table=f)
   obs = Observation(spec, filt, binset=wavnew, force='taper')
 
-  return obs.binflux
+  return obs.binflux.value
 
 
 

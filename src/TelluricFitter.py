@@ -48,7 +48,7 @@ Usage:
 from __future__ import print_function, division
 
 import sys
-import os
+from collections import OrderedDict
 from functools import partial
 import FittingUtilities
 import warnings
@@ -59,7 +59,7 @@ from numpy.polynomial import chebyshev
 from scipy.interpolate import UnivariateSpline
 from scipy.optimize import leastsq, fminbound
 from scipy.linalg import svd, diagsvd
-from scipy import mat
+from numpy import asmatrix as mat
 import matplotlib.pyplot as plt
 from astropy import units as u
 
@@ -68,13 +68,17 @@ import DataStructures
 
 
 class TelluricFitter:
-    def __init__(self, debug=False, debug_level=2, print_lblrtm_output=True):
+    def __init__(self, debug=False, debug_level=2, print_lblrtm_output=True,
+                 cache_models=False, chisq_path=None, prefer_hk_tape=False):
         """
         Initialize the TelluricFitter class.
 
         :param debug: Flag to print a bunch of messages to screen for debugging purposes
         :param debug_level: An integer from 1-5 that controls how much gets printed. 1 is the least and 5 is the most.
         :param print_lblrtm_output: Show printouts from fortran (lblrtm) code
+        :param cache_models: Reuse identical atmospheric models within this fitter
+        :param chisq_path: Optional path for this fitter's per-iteration chi-square log
+        :param prefer_hk_tape: Use the compact H/K line tape for covered wavelengths
 
         :return: An instance of TelluricFitter.
         """
@@ -96,7 +100,6 @@ class TelluricFitter:
         self.data = None
         self.resolution_bounds = [10000.0, 100000.0]
 
-        homedir = os.environ['HOME']
         self.resolution_fit_mode = "gauss"
         self.fit_primary = False
         self.fit_source = False
@@ -106,7 +109,10 @@ class TelluricFitter:
         self.wavelength_fit_order = 3
         self.debug = debug
         self.debug_level = debug_level  #Number from 1-5, with 5 being the most verbose
-        self.Modeler = MakeModel.Modeler(debug=self.debug, print_lblrtm_output=print_lblrtm_output)
+        self.Modeler = MakeModel.Modeler(debug=self.debug, print_lblrtm_output=print_lblrtm_output,
+                                       prefer_hk_tape=prefer_hk_tape)
+        self._atmospheric_models = OrderedDict() if cache_models else None
+        self.chisq_path = chisq_path
         self.parvals = [[] for i in range(len(self.parnames))]
         self.chisq_vals = []
         self.ignore = []
@@ -116,9 +122,9 @@ class TelluricFitter:
         self.source_args = [61, 4]
         self.source_kwargs = dict(lowreject=2, highreject=3, numiters=5)
 
-        #Just open and close chisq_summary, to clear anything already there
-        outfile = open("chisq_summary.dat", "w")
-        outfile.close()
+        if self.chisq_path is not None:
+            with open(self.chisq_path, "w"):
+                pass  # Start a fresh trace for this fitter.
 
         # Set up the logger
         if debug:
@@ -501,26 +507,20 @@ class TelluricFitter:
                 i += 1
 
 
-        #Set up the fitting logfile and logging arrays
+        # Reset the in-memory fit diagnostics and write a header if requested.
         self.parvals = [[] for i in range(len(self.parnames))]
         self.chisq_vals = []
-        outfile = open("chisq_summary.dat", "a")
-        outfile.write("\n\n\n\n")
-        for i in range(len(self.parnames)):
-            if self.fitting[i]:
-                outfile.write("%s\t" % self.parnames[i])
-        outfile.write("X^2\n")
-        outfile.close()
+        if self.chisq_path is not None:
+            with open(self.chisq_path, "a") as trace:
+                trace.write("\n\n\n\n")
+                for name, is_fitted in zip(self.parnames, self.fitting):
+                    if is_fitted:
+                        trace.write("%s\t" % name)
+                trace.write("X^2\n")
 
 
         #Perform the fit
         self.first_iteration = True
-        errfcn = lambda pars: np.sum(self.FitErrorFunction(pars)**2)
-        bounds = [self.bounds[i] for i in range(len(self.parnames)) if self.fitting[i]]
-        optdict = {"rhobeg": [1, 5, 1000.0]}
-        optdict = {"eps": 5}
-        bfgs_optdict = {'disp': 2, 'pgtol': 1e-8, 'epsilon': 1, 'approx_grad': True}
-        slsqp_optdict = {'disp': 2, 'eps': 1e-1}
         output = leastsq(self.FitErrorFunction, fitpars, full_output=True, epsfcn=1e-1)
 
         fitpars = output[0]
@@ -571,8 +571,6 @@ class TelluricFitter:
             model, resolution = self.GenerateModel(fitpars, return_resolution=True)
         else:
             model = self.GenerateModel(fitpars)
-        outfile = open("chisq_summary.dat", 'a')
-        #weights = 1.0 / self.data.err
         weights = np.ones(self.data.size())
         weights /= weights.sum()
 
@@ -588,20 +586,18 @@ class TelluricFitter:
 
         logging.info("Fraction of points used in X^2 evaluation: {}".format(float(good.size)/float(self.data.size())))
         return_array = (self.data.y - self.data.cont * model.y)[good] * weights[good]
-        #Evaluate bound conditions and output the parameter value to the logfile.
-        fit_idx = 0
-        for i in range(len(self.bounds)):
-            if self.fitting[i]:
-                #if len(self.bounds[i]) == 2:
-                #    return_array += FittingUtilities.bound(self.bounds[i], fitpars[fit_idx])
-                outfile.write("%.12g\t" % self.const_pars[i])
-                self.parvals[i].append(self.const_pars[i])
-                fit_idx += 1
-        outfile.write("%g\n" % (np.sum(return_array**2) / float(weights.size)))
-
-        self.chisq_vals.append(np.sum(return_array**2) / float(weights.size))
-        logging.info("X^2 = {}".format(np.sum(return_array**2) / float(weights.size)))
-        outfile.close()
+        chi_squared = np.sum(return_array**2) / float(weights.size)
+        for history, value, is_fitted in zip(self.parvals, self.const_pars, self.fitting):
+            if is_fitted:
+                history.append(value)
+        self.chisq_vals.append(chi_squared)
+        if self.chisq_path is not None:
+            with open(self.chisq_path, "a") as trace:
+                for value, is_fitted in zip(self.const_pars, self.fitting):
+                    if is_fitted:
+                        trace.write("%.12g\t" % value)
+                trace.write("%g\n" % chi_squared)
+        logging.info("X^2 = {}".format(chi_squared))
 
         return return_array
 
@@ -609,6 +605,23 @@ class TelluricFitter:
     ### -----------------------------------------------
 
 
+
+    def _make_atmospheric_model(self, *args, **kwargs):
+        cache = self._atmospheric_models
+        if cache is None:
+            return self.Modeler.MakeModel(*args, **kwargs)
+
+        # Include the atmosphere because callers can edit it between fits.
+        key = repr((args, kwargs, self.Modeler.Atmosphere, tuple(self.Modeler.layers)))
+        if key in cache:
+            cache.move_to_end(key)
+            return cache[key].copy()
+
+        model = self.Modeler.MakeModel(*args, **kwargs)
+        cache[key] = model.copy()
+        if len(cache) > 32:
+            cache.popitem(last=False)
+        return model
 
     def GenerateModel(self, pars, nofit=False, separate_source=False, return_resolution=False, broaden=False, model=None, air_wave=None):
         """
@@ -673,7 +686,7 @@ class TelluricFitter:
             air_wave_overwrite = self.air_wave
         #Generate the model:
         if model is None:
-            model = self.Modeler.MakeModel(pressure, temperature, wavenum_start, wavenum_end, angle, h2o, co2, o3, n2o, co,
+            model = self._make_atmospheric_model(pressure, temperature, wavenum_start, wavenum_end, angle, h2o, co2, o3, n2o, co,
                                            ch4, o2, no, so2, no2, nh3, hno3, lat=lat, alt=alt, wavegrid=None,
                                            resolution=None, vac2air=air_wave_overwrite)
 
@@ -1332,13 +1345,27 @@ class TelluricFitter:
         Model = UnivariateSpline(model.x, model.y, s=0)
         xnew = np.linspace(data.x[0], data.x[-1], n)
         ynew = Spectrum(xnew)
-        model_new = FittingUtilities.RebinData(model, xnew).y
+        model_new = FittingUtilities.RebinFlux(model, xnew)
 
-        #Make 'design matrix'
-        design = np.zeros((n - m, m))
-        for j in range(m):
-            for i in range(m // 2, n - m // 2 - 1):
-                design[i - m // 2, j] = model_new[i - j + m // 2]
+        # Each row holds m neighboring model samples. Its dot product
+        # with the kernel gives one sample of the convolved model.
+        # For [a, b, c, d, e, f] and m=3, the windows are [a, b, c],
+        # [b, c, d], [c, d, e], and [d, e, f].
+        # Keep the first n-m windows to match the original fit's row count.
+        # Reverse each row to match the convolution indexing, giving
+        # [c, b, a], [d, c, b], and [e, d, c] in this example.
+        #
+        # Original loop for reference:
+        # design = np.zeros((n - m, m))
+        # for j in range(m):
+        #     for i in range(m // 2, n - m // 2 - 1):
+        #         design[i - m // 2, j] = model_new[i - j + m // 2]
+        # design = mat(design)
+        #
+        # Copy the strided view to a contiguous array before SVD.
+        design = np.ascontiguousarray(
+            np.lib.stride_tricks.sliding_window_view(model_new, m)[:n-m, ::-1]
+        )
         design = mat(design)
 
         #Do Singular Value Decomposition

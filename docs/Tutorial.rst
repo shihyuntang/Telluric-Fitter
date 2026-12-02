@@ -1,7 +1,9 @@
 TelFit Tutorial
 ================
 
-After installation, there should a few usage examples in ~/.TelFit/examples. We go into a bit more detail on what the examples are doing here.
+Find the usage examples in the source checkout's ``examples/`` directory.
+For a versioned installation, select the profile as described in
+:doc:`Installation` before running an example.
 
 .. toctree::
    :maxdepth: 1

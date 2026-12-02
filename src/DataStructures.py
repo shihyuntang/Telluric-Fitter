@@ -178,7 +178,7 @@ def CombineXYpoints(xypts, snr=None, xspacing=None, numpoints=None, interp_order
     x = np.linspace(first, last, numpoints)
 
     full_array = xypoint(x=x, y=np.zeros(x.size))
-    numvals = np.zeros(x.size, dtype=np.float)  #The number of arrays each x point is in
+    numvals = np.zeros(x.size, dtype=float)  #The number of arrays each x point is in
     normalization = 0.0
     for xypt in xypts:
         interpolator = InterpolatedUnivariateSpline(xypt.x, xypt.y / xypt.cont, k=interp_order)

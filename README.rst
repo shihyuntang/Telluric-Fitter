@@ -17,18 +17,22 @@ As of version `v1.4.0` TelFit now only runs on Python 3.  Python 2 support has b
   - scipy v0.13 or greater
   - astropy v0.2 or greater
   - lockfile
-  - pysynphot v0.7 or greater
+  - synphot
   - fortranformat
   - **cython**
   - **requests**
 
-The bolded entries are required *before* installation, so make sure you get them from pip, apt-get/yum, or conda (depending on your OS and python distribution). The setup script will attempt to install the rest if you don't have them, but I suggest doing it yourself just to make sure nothing goes wrong. Once you have the dependencies, simply type
+Install the bolded Python build dependencies, setuptools, and the native
+build tools described in the `installation guide`_. From the TelFit source
+directory, run:
 
 .. code:: bash
 
-    pip install TelFit
+    python setup.py build && python -m pip install --no-build-isolation .
 
-to install TelFit. It may take a while, as it needs to build the LBLRTM code and some of its standard input files.
+The first build downloads the model data, compiles LNFL and LBLRTM, and
+creates a profile under ``~/.TelFit/profiles/``. TelFit uses the profile
+selected by ``~/.TelFit/current``.
 
 Running TelFit
 --------------
@@ -57,3 +61,5 @@ should:
 
 .. _my paper: http://adsabs.harvard.edu/abs/2014AJ....148...53G
 .. _documentation:  http://telfit.readthedocs.org/en/latest/
+
+.. _installation guide: docs/Installation.rst
